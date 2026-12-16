@@ -1,198 +1,49 @@
-# /AIST — Belarus-focused Digital Assistant
+# /AIST
 
-/AIST — веб-приложение для диалога с AI и работы с документами. Проект объединяет Next.js, PostgreSQL и собственный модельный backend на базе Qwen2.5-7B-Instruct, адаптированной под белорусские пользовательские сценарии с помощью SFT и QLoRA. Исходная интеграция с DeepSeek через OpenRouter сохранена как альтернативный backend.
+**A document-aware AI assistant for Belarus-focused workflows.**
 
-## Суть проекта
+/AIST combines an authenticated web chat with file-based context. This repository contains the Next.js application and an engineering write-up of a separate Qwen adaptation workflow.
 
-Универсальный чат был расширен локальным ML-компонентом. Ассистент обучался объяснять материалы простым языком, учитывать белорусский контекст, задавать уточняющие вопросы и отвечать по предоставленным документам. Актуальные сведения передаются в контексте: fine-tuning не заменяет обновление источников.
+## What runs from this repository
 
-## Возможности
+| Area | Public implementation |
+| --- | --- |
+| Sign-in | Google OAuth with NextAuth and JWT sessions |
+| Chat | Next.js 15 and React 19, with server-side calls to DeepSeek through OpenRouter |
+| Document context | PDF, Word and plain-text extraction, with extracted text passed into the conversation |
+| Image attachments | The upload route can accept image files. Image analysis requires a separate OCR or computer vision component |
+| Data model | Prisma schema and PostgreSQL migrations for accounts, chats, messages and files. Chat history is disabled in this public snapshot |
 
-- Google OAuth через NextAuth; JWT-сессии.
-- Персональные чаты и сообщения в PostgreSQL через Prisma.
-- Markdown-ответы: заголовки, списки, код.
-- Загрузка PDF, DOCX, текстовых файлов и изображений.
-- Передача извлечённого содержимого в контекст генерации.
-- Удаление чатов.
-- Локализованный модельный backend: Qwen2.5-7B-Instruct + LoRA.
-- Альтернативный backend: deepseek/deepseek-chat через OpenRouter.
+The [chat route](src/app/api/chat/route.ts), [upload route](src/app/api/upload/route.ts), [file processor](src/lib/fileProcessor.ts), and [Prisma schema](prisma/schema.prisma) show how these pieces are split.
 
-Поддержка загрузки изображения не означает, что текстовая Qwen самостоятельно распознаёт его содержимое. Для содержательного анализа изображения требуется отдельное OCR/vision-извлечение; его результат передаётся текстовой модели.
+## Model adaptation case study
 
-## Стек
+The documented Belarus-focused workflow used **Qwen2.5-7B-Instruct**, supervised fine-tuning, and **4-bit QLoRA** with Transformers, PEFT, TRL and bitsandbytes. The training task was to explain local material in plain language, ask clarifying questions, and answer from supplied documents.
 
-| Компонент | Технологии |
-|---|---|
-| Web | Next.js 15, App Router, React 19 |
-| Авторизация | NextAuth, Google OAuth, JWT |
-| База | PostgreSQL, Prisma |
-| Исходный LLM backend | OpenRouter, deepseek/deepseek-chat |
-| Адаптированная модель | Qwen2.5-7B-Instruct + LoRA |
-| Обучение | Python, Transformers, PEFT, TRL, bitsandbytes |
-| Inference | Отдельный OpenAI-совместимый сервис; vLLM |
-| Markdown | remark, remark-html |
+- **Data preparation.** Normalize source text, record provenance, remove duplicate examples, and build source-grounded question/answer pairs. Keep each source document and its revisions together when splitting data.
+- **Evaluation.** Compare the base model and adapter on the same held-out documents with matched prompts and decoding settings. Review source fidelity, local context, readability, and behavior when the evidence is incomplete.
+- **Serving design.** Serve the base model and LoRA adapter through a separate OpenAI-compatible vLLM service. The public web route uses DeepSeek. Running a Qwen variant requires the adapter and a separate integration with the serving endpoint.
 
-## Архитектура
+The project documentation does not include published benchmark scores or a reproducible training artifact.
 
-```text
-Browser
-  -> Next.js: UI + API + NextAuth
-       -> Prisma -> PostgreSQL
-       -> Upload -> Extracted text -> Model context
-       -> Model backend
-            -> OpenRouter -> DeepSeek
-            -> OpenAI-compatible endpoint -> Qwen + LoRA
-```
+## Run the web app
 
-Веб-часть остаётся монолитным Next.js-приложением. Обучение и GPU inference вынесены за её пределы.
-
-## Fine-tuning
-
-### Данные
-
-Корпус собирался из отобранных материалов с подходящими условиями использования и собственных примеров:
-
-- МНС Беларуси: разъяснения для физических лиц, налоги, фриланс и самостоятельная деятельность.
-- Приёмные комиссии и университеты: правила поступления, инструкции и FAQ; в частности материалы БГУ.
-- Белстат: статистические таблицы, пояснения к показателям и задания на интерпретацию данных.
-- Собственная разметка: уточнения, разговорные запросы, объяснение документов и ответы при недостатке информации.
-
-Источники для проверки происхождения материалов: МНС — https://nalog.gov.by/individuals/ и https://nalog.gov.by/question-answer/; БГУ — https://abiturient.bsu.by/; Белстат — https://www.belstat.gov.by/ofitsialnaya-statistika/bazy-dannyh/.
-
-Общедоступность не приравнивалась к автоматическому разрешению на обучение: условия использования проверялись отдельно. Метаданные включали источник, дату получения и дату публикации при её наличии.
-
-### Подготовка
-
-1. Извлечение и нормализация текста.
-2. Удаление технического мусора, дубликатов и персональных данных.
-3. Разбиение на смысловые фрагменты.
-4. Подготовка диалогов «контекст — вопрос — ответ».
-5. Проверка ответов по оригиналу.
-6. Разделение train / validation / test по исходным документам.
-
-```json
-{"messages":[{"role":"system","content":"Ты /AIST. Отвечай по источнику; не добавляй отсутствующие требования."},{"role":"user","content":"Контекст: [фрагмент документа]. Вопрос: Объясни порядок действий."},{"role":"assistant","content":"По предоставленному документу порядок следующий: ..."}]}
-```
-
-### Метод
-
-Использовался SFT с QLoRA. Базовые веса загружались в 4-битном представлении; обучались LoRA-адаптеры. Стек обучения: Transformers, PEFT, TRL и bitsandbytes. Результатом являлся адаптер к зафиксированной ревизии базовой Qwen.
-
-Число примеров, гиперпараметры, GPU и длительность обучения следует брать из сохранённых конфигураций и журналов эксперимента; эта документация не подменяет их предположениями.
-
-### Оценка
-
-Базовая Qwen и Qwen с адаптером сравнивались на одинаковом отложенном наборе, с одинаковыми prompt и контекстом. Отдельно проводилось сравнение с исходным DeepSeek backend.
-
-Критерии: верность источнику, локальный контекст, отсутствие выдуманных требований, корректные уточнения, читаемость ответа. Отбор адаптера проводился по результатам проверки. Численные улучшения и live A/B-тестирование не заявляются без соответствующих результатов.
-
-## Локальный запуск веб-приложения
-
-### Требования
-
-- Node.js, совместимый с Next.js 15 и зависимостями проекта.
-- PostgreSQL.
-- npm.
-- Google OAuth credentials для входа.
-- OpenRouter API key или доступный собственный inference endpoint.
-
-### Установка
-
-```bash
-npm install
-```
-
-### Переменные окружения
-
-Ниже приведён шаблон конфигурации. Имена переменных модельного слоя необходимо согласовать с реализацией проекта.
+Use Node.js 22, npm, Google OAuth credentials and your own OpenRouter key. Keep these values in an untracked `.env.local` at the repository root.
 
 ```dotenv
-DATABASE_URL=postgresql://USER:PASSWORD@localhost:5432/aist
 NEXTAUTH_URL=http://localhost:3000
 NEXTAUTH_SECRET=replace-with-a-random-secret
-GOOGLE_CLIENT_ID=replace-me
-GOOGLE_CLIENT_SECRET=replace-me
-
-OPENROUTER_API_KEY=replace-me
-OPENROUTER_MODEL=deepseek/deepseek-chat
-
-LLM_BACKEND=local
-LOCAL_LLM_BASE_URL=http://localhost:8000/v1
-LOCAL_LLM_API_KEY=replace-with-your-service-key
-LOCAL_LLM_MODEL=aist-qwen
+GOOGLE_CLIENT_ID=replace-with-your-google-client-id
+GOOGLE_CLIENT_SECRET=replace-with-your-google-client-secret
+OPENROUTER_API_KEY=replace-with-your-openrouter-key
 ```
 
-Не коммитьте `.env` и ключи. Для Google OAuth используйте callback:
-
-```text
-http://localhost:3000/api/auth/callback/google
-```
-
-### Prisma и запуск
+Register `http://localhost:3000/api/auth/callback/google` as an authorized Google OAuth redirect URI.
 
 ```bash
-npx prisma generate
-npx prisma migrate deploy
+npm ci
 npm run dev
 ```
 
-Приложение: http://localhost:3000. `migrate deploy` применяет уже существующие миграции из `prisma/migrations`.
-
-## Inference-сервис
-
-Обученный адаптер развёртывается отдельно от Next.js. Ниже — пример запуска через vLLM; путь к адаптеру и параметры инфраструктуры нужно заменить фактическими.
-
-```bash
-vllm serve Qwen/Qwen2.5-7B-Instruct \
-  --enable-lora \
-  --lora-modules aist-qwen=/path/to/aist-adapter \
-  --api-key YOUR_SERVICE_KEY \
-  --port 8000
-```
-
-Это пример LoRA-serving базовой модели, а не команда запуска 4-битного обучающего процесса. Режим квантизации inference настраивается и проверяется отдельно.
-
-Backend отправляет запросы на `/v1/chat/completions`, используя имя адаптера в поле `model`. Inference endpoint не должен быть общедоступным без аутентификации и ограничений.
-
-## API
-
-| Метод | Endpoint | Назначение |
-|---|---|---|
-| GET / POST | `/api/auth/[...nextauth]` | Маршруты NextAuth |
-| POST | `/api/chat` | Диалог с моделью |
-| DELETE | `/api/chat?id=<chatId>` | Удаление чата |
-| POST | `/api/upload` | Загрузка и извлечение содержимого |
-
-Пример тела запроса чата:
-
-```json
-{"messages":[{"role":"user","content":"Объясни этот документ"}],"chatId":"optional-chat-id","fileContext":"Извлечённый текст"}
-```
-
-Входной API приложения сохраняет привычный контракт; преобразование запроса под выбранный модельный backend выполняется на сервере.
-
-## Оптимизация и эксплуатация
-
-В модельном слое разделены обучение и обслуживание запросов. Ограничение истории, длины ответа и объёма файлового контекста позволяет контролировать нагрузку. Streaming и параметры batching проверяются на конкретном inference-развёртывании; выигрыш по скорости не предполагается автоматически из наличия QLoRA.
-
-Для воспроизводимости нужны версия базовой модели, версия адаптера, конфигурация обучения, версия датасета и результаты оценки.
-
-## Ограничения
-
-- Модель не заменяет профессиональную юридическую или налоговую консультацию.
-- Изменяющиеся правила и показатели требуют актуального контекста.
-- Передача текста файла в prompt — не fine-tuning и не полноценная RAG-система.
-- Качество белорусского языка оценивается отдельно от русского.
-- Изображения требуют OCR/vision для извлечения содержания.
-- Открытые веса не делают GPU и хостинг бесплатными.
-
-## Дальнейшее развитие
-
-- Боковая панель истории чатов.
-- Выбор модели и режимов работы.
-- RU/EN-локализация интерфейса.
-- Ограничения размера файлов и обработка больших документов.
-- Поиск по обновляемой базе источников.
-- Автоматизированный регрессионный набор и версионирование экспериментов.
-
+Open [localhost:3000](http://localhost:3000). Set `DATABASE_URL` when working with the PostgreSQL schema. Apply the checked-in migrations to a fresh local database with `npx prisma migrate deploy`.
 
