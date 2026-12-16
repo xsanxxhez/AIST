@@ -7,7 +7,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:integration": "node --test tests/chat-history.test.mjs"
   },
   "dependencies": {
     "@auth/prisma-adapter": "^2.7.2",
@@ -22,7 +23,7 @@
     "fs-extra": "^11.3.2",
     "lucide-react": "^0.544.0",
     "mammoth": "^1.11.0",
-    "next": "15.5.4",
+    "next": "15.5.31",
     "next-auth": "^4.24.11",
     "nodemailer": "^6.10.1",
     "openai": "^5.23.1",
@@ -41,7 +42,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "15.5.4",
+    "eslint-config-next": "15.5.31",
     "tailwindcss": "^4",
     "typescript": "^5"
   }

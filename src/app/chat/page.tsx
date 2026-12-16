@@ -1,13 +1,14 @@
 'use client'
 
 import { useSession, signOut } from 'next-auth/react'
+import Image from 'next/image'
 import { useRouter } from 'next/navigation'
-import { useEffect, useState, useRef } from 'react'
+import { useCallback, useEffect, useState, useRef } from 'react'
 
 type Message = {
   role: 'user' | 'assistant'
   content: string
-  timestamp: Date
+  timestamp: string
   html?: string // HTML версия сообщения для markdown
 }
 
@@ -15,6 +16,21 @@ type FileContext = {
   content: string
   filename: string
   fileType: string
+}
+
+type SavedChat = { id: string; title: string; updatedAt: string }
+type SavedMessage = Omit<Message, 'timestamp'> & { createdAt: string }
+
+function updateChatUrl(id: string | null) {
+  const url = new URL(window.location.href)
+  if (id) url.searchParams.set('chat', id)
+  else url.searchParams.delete('chat')
+  window.history.replaceState(null, '', url)
+}
+
+async function responseError(response: Response, fallback: string) {
+  const data = await response.json().catch(() => null)
+  return new Error(data?.error || fallback)
 }
 
 // SVG иконки (замена для lucide-react)
@@ -68,91 +84,169 @@ export default function ChatPage() {
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
   const [isLoading, setIsLoading] = useState(false)
-  const [chatId, setChatId] = useState<string | null>(null)
+  const [activeChat, setActiveChat] = useState<SavedChat | null>(null)
+  const [chats, setChats] = useState<SavedChat[]>([])
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [historyLoading, setHistoryLoading] = useState(true)
+  const [historyError, setHistoryError] = useState('')
+  const [error, setError] = useState('')
+  const inFlight = useRef(false)
+  const pendingTurn = useRef<{ id: string; key: string } | null>(null)
   const [fileContext, setFileContext] = useState<FileContext | null>(null)
   const [isDragging, setIsDragging] = useState(false)
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  useEffect(() => {
-    if (status === 'unauthenticated') {
-      router.push('/')
+  const refreshChats = useCallback(async (signal?: AbortSignal) => {
+    setHistoryLoading(true)
+    setHistoryError('')
+    try {
+      const response = await fetch('/api/chats', { signal })
+      if (!response.ok) throw await responseError(response, 'Не удалось загрузить историю')
+      const data: { chats: SavedChat[] } = await response.json()
+      setChats(data.chats)
+    } catch (error) {
+      if (!signal?.aborted) setHistoryError(error instanceof Error ? error.message : 'История недоступна')
+    } finally {
+      if (!signal?.aborted) setHistoryLoading(false)
     }
-  }, [status, router])
+  }, [])
+
+  const openChat = useCallback(async (id: string, signal?: AbortSignal) => {
+    if (inFlight.current) return
+    inFlight.current = true
+    setIsLoading(true)
+    setError('')
+    try {
+      const response = await fetch('/api/chats/' + encodeURIComponent(id), { signal })
+      if (!response.ok) throw await responseError(response, 'Не удалось открыть чат')
+      const data: { chat: SavedChat & { messages: SavedMessage[] } } = await response.json()
+      const { messages: saved, ...chat } = data.chat
+      setActiveChat(chat)
+      setMessages(saved.map(({ role, content, html, createdAt }) => ({ role, content, html, timestamp: createdAt })))
+      setInput('')
+      setFileContext(null)
+      setHistoryOpen(false)
+      pendingTurn.current = null
+      updateChatUrl(id)
+    } catch (error) {
+      if (!signal?.aborted) setError(error instanceof Error ? error.message : 'Чат недоступен')
+    } finally {
+      inFlight.current = false
+      if (!signal?.aborted) setIsLoading(false)
+    }
+  }, [])
 
   useEffect(() => {
-    scrollToBottom()
+    if (status === 'unauthenticated') router.push('/')
+    if (status !== 'authenticated') return
+
+    const controller = new AbortController()
+    void refreshChats(controller.signal)
+    const chat = new URLSearchParams(window.location.search).get('chat')
+    if (chat) void openChat(chat, controller.signal)
+    return () => controller.abort()
+  }, [status, router, refreshChats, openChat])
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  const startNewChat = () => {
+    if (inFlight.current) return
+    setActiveChat(null)
+    setMessages([])
+    setInput('')
+    setFileContext(null)
+    setError('')
+    setHistoryOpen(false)
+    pendingTurn.current = null
+    updateChatUrl(null)
+  }
+
+  const deleteActiveChat = async () => {
+    if (!activeChat || inFlight.current || !window.confirm('Удалить чат и все сообщения в нём?')) return
+    inFlight.current = true
+    setIsLoading(true)
+    setError('')
+    try {
+      const response = await fetch('/api/chats/' + encodeURIComponent(activeChat.id), { method: 'DELETE' })
+      if (!response.ok) throw await responseError(response, 'Не удалось удалить чат')
+      inFlight.current = false
+      startNewChat()
+      setChats(current => current.filter(chat => chat.id !== activeChat.id))
+      void refreshChats()
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Не удалось удалить чат')
+    } finally {
+      inFlight.current = false
+      setIsLoading(false)
+    }
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!input.trim() || isLoading) return
+    const question = input.trim()
+    if (!question || inFlight.current) return
 
-    const userMessage: Message = {
-      role: 'user',
-      content: input,
-      timestamp: new Date()
-    }
-    const newMessages = [...messages, userMessage]
-    setMessages(newMessages)
+    const key = JSON.stringify([activeChat?.id, question, fileContext?.content])
+    if (pendingTurn.current?.key !== key) pendingTurn.current = { id: crypto.randomUUID(), key }
+
+    const userMessage: Message = { role: 'user', content: question, timestamp: new Date().toISOString() }
+    const optimistic = [...messages, userMessage]
+    inFlight.current = true
+    setMessages(optimistic)
     setInput('')
+    setError('')
     setIsLoading(true)
 
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          messages: newMessages,
-          chatId: chatId,
-          fileContext: fileContext?.content
+          message: question,
+          chatId: activeChat?.id,
+          chatVersion: activeChat?.updatedAt,
+          requestId: pendingTurn.current.id,
+          fileContext: fileContext?.content,
         }),
       })
-
-      if (!response.ok) {
-        const errorData = await response.json()
-        throw new Error(errorData.error || 'Ошибка API')
-      }
-
+      if (!response.ok) throw await responseError(response, 'Не удалось отправить сообщение')
       const data = await response.json()
-      setMessages([...newMessages, {
+      const chat: SavedChat = {
+        id: data.chatId,
+        title: activeChat?.title ?? [...question.replace(/\s+/g, ' ')].slice(0, 72).join(''),
+        updatedAt: data.chatVersion,
+      }
+      setMessages([...optimistic, {
         role: 'assistant',
         content: data.message,
-        html: data.messageHtml, // HTML версия для markdown
-        timestamp: new Date()
+        html: data.messageHtml,
+        timestamp: data.timestamp,
       }])
-
-      if (data.chatId && !chatId) {
-        setChatId(data.chatId)
-      }
+      setActiveChat(chat)
+      setChats(current => [chat, ...current.filter(item => item.id !== chat.id)].slice(0, 50))
+      updateChatUrl(chat.id)
+      pendingTurn.current = null
     } catch (error) {
-      console.error('Ошибка:', error)
-      setMessages(prev => [...prev, {
-        role: 'assistant',
-        content: `Ошибка: ${error instanceof Error ? error.message : 'Неизвестная ошибка'}`,
-        timestamp: new Date()
-      }])
+      setMessages(messages)
+      setInput(question)
+      setError(error instanceof Error ? error.message : 'Не удалось отправить сообщение')
     } finally {
+      inFlight.current = false
       setIsLoading(false)
     }
   }
 
   const handleFileUpload = async (file: File) => {
-    if (!file) return
-
-    console.log('Загрузка файла:', file.name)
+    if (inFlight.current) return
+    inFlight.current = true
+    setError('')
     setIsLoading(true)
 
     const formData = new FormData()
     formData.append('file', file)
-    formData.append('chatId', chatId || 'temp')
 
     try {
       const response = await fetch('/api/upload', {
@@ -173,25 +267,18 @@ export default function ChatPage() {
         fileType: data.file.mimeType
       })
 
-      // Добавляем сообщение о загруженном файле
-      const fileMessage: Message = {
-        role: 'user',
-        content: `📎 Загружен файл: ${data.file.originalName}`,
-        timestamp: new Date()
-      }
-      setMessages(prev => [...prev, fileMessage])
-
     } catch (error) {
-      console.error('Ошибка загрузки:', error)
-      alert(`Ошибка при загрузке файла: ${error instanceof Error ? error.message : 'Неизвестная ошибка'}`)
+      setError(error instanceof Error ? error.message : 'Не удалось загрузить файл')
     } finally {
+      inFlight.current = false
       setIsLoading(false)
     }
   }
 
   const handleFileInput = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
-    if (file) handleFileUpload(file)
+    if (file) void handleFileUpload(file)
+    event.target.value = ''
   }
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -218,8 +305,8 @@ export default function ChatPage() {
     setFileContext(null)
   }
 
-  const formatTime = (date: Date) => {
-    return date.toLocaleTimeString('ru-RU', {
+  const formatTime = (date: string) => {
+    return new Date(date).toLocaleTimeString('ru-RU', {
       hour: '2-digit',
       minute: '2-digit'
     })
@@ -248,11 +335,15 @@ export default function ChatPage() {
   }
 
   return (
-    <div className="h-screen bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 flex flex-col">
+    <div className="h-dvh bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 flex flex-col">
       {/* Header */}
       <header className="border-b border-white/10 bg-white/5 backdrop-blur-xl">
         <div className="h-16 px-6 flex items-center justify-between">
-          <div className="flex items-center gap-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <button type="button" className="rounded-lg border border-white/15 px-3 py-2 text-sm text-white lg:hidden"
+              aria-expanded={historyOpen} aria-controls="chat-history" onClick={() => setHistoryOpen(open => !open)}>
+              Чаты
+            </button>
             <div className="flex items-center gap-3">
               <div className="w-8 h-8 bg-gradient-to-r from-blue-500 to-purple-600 rounded-lg flex items-center justify-center">
                 <span className="text-white font-bold text-sm">AI</span>
@@ -278,11 +369,10 @@ export default function ChatPage() {
 
           <div className="flex items-center gap-4">
             <div className="flex items-center gap-3">
-              <img
-                src={session.user?.image || ''}
-                alt="Profile"
-                className="w-8 h-8 rounded-full border-2 border-white/20"
-              />
+              {session.user?.image && (
+                <Image src={session.user.image} width={32} height={32} alt=""
+                  unoptimized className="h-8 w-8 rounded-full border-2 border-white/20" />
+              )}
               <span className="text-white text-sm font-medium hidden sm:block">
                 {session.user?.name}
               </span>
@@ -298,8 +388,44 @@ export default function ChatPage() {
         </div>
       </header>
 
-      {/* Main Chat Area */}
-      <div className="flex-1 flex flex-col min-h-0">
+      <div className="relative flex min-h-0 flex-1">
+        <aside id="chat-history" aria-label="История чатов"
+          className={`${historyOpen ? 'flex' : 'hidden'} absolute inset-y-0 left-0 z-10 w-72 max-w-[85vw] flex-col border-r border-white/10 bg-slate-950/95 p-4 text-white shadow-xl lg:static lg:flex lg:shadow-none`}>
+          <button type="button" disabled={isLoading} onClick={startNewChat}
+            className="rounded-xl bg-blue-500/20 px-4 py-3 text-left font-semibold hover:bg-blue-500/30 disabled:opacity-50">
+            + Новый чат
+          </button>
+          <div className="mt-5 flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">Недавние чаты</h2>
+            <button type="button" disabled={historyLoading} onClick={() => void refreshChats()}
+              className="rounded px-2 py-1 text-xs text-blue-200 hover:bg-white/10 disabled:opacity-50">
+              Обновить
+            </button>
+          </div>
+          <nav className="mt-2 min-h-0 flex-1 space-y-1 overflow-y-auto" aria-label="Недавние чаты">
+            {historyError && <p role="status" className="px-2 py-2 text-sm text-rose-200">{historyError}</p>}
+            {historyLoading && chats.length === 0 && <p className="px-2 py-2 text-sm text-white/60">Загрузка…</p>}
+            {!historyLoading && !historyError && chats.length === 0 && (
+              <p className="px-2 py-2 text-sm text-white/60">Здесь появятся сохранённые чаты.</p>
+            )}
+            {chats.map(chat => (
+              <button key={chat.id} type="button" title={chat.title} disabled={isLoading}
+                aria-current={activeChat?.id === chat.id ? 'true' : undefined}
+                onClick={() => void openChat(chat.id)}
+                className="w-full truncate rounded-lg px-3 py-2.5 text-left text-sm text-white/80 hover:bg-white/10 aria-[current=true]:bg-white/15 disabled:opacity-50">
+                {chat.title}
+              </button>
+            ))}
+          </nav>
+          {activeChat && (
+            <button type="button" disabled={isLoading} onClick={() => void deleteActiveChat()}
+              className="mt-2 rounded-lg px-3 py-2 text-left text-sm text-rose-200 hover:bg-rose-500/10 disabled:opacity-50">
+              Удалить текущий чат
+            </button>
+          )}
+        </aside>
+
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Messages */}
         <div
           className={`flex-1 overflow-y-auto p-6 transition-all duration-200 ${
@@ -320,10 +446,10 @@ export default function ChatPage() {
                   <p className="text-lg">Задайте вопрос или загрузите файл для начала работы</p>
                   <div className="flex justify-center gap-4 pt-4">
                     <div className="text-sm bg-white/5 px-3 py-2 rounded-lg border border-white/10">
-                      📄 PDF, Word, Текст
+                      📄 PDF, DOCX, Текст
                     </div>
                     <div className="text-sm bg-white/5 px-3 py-2 rounded-lg border border-white/10">
-                      🖼️ Изображения
+                      🖼️ Изображения без OCR
                     </div>
                   </div>
                 </div>
@@ -408,7 +534,7 @@ export default function ChatPage() {
                   </div>
                   <div>
                     <p className="text-white text-sm font-medium">{fileContext.filename}</p>
-                    <p className="text-white/40 text-xs">Файл загружен</p>
+                    <p className="text-white/40 text-xs">{fileContext.content ? 'Текст файла добавлен к вопросу' : 'Изображение без извлечения текста'}</p>
                   </div>
                 </div>
                 <button
@@ -420,17 +546,19 @@ export default function ChatPage() {
               </div>
             )}
 
+            {error && <p role="alert" className="mb-3 rounded-lg bg-rose-500/10 px-4 py-2 text-sm text-rose-100">{error}</p>}
             <form onSubmit={handleSubmit} className="flex gap-3">
               <input
                 type="file"
                 ref={fileInputRef}
                 onChange={handleFileInput}
                 className="hidden"
-                accept=".txt,.md,.json,.pdf,.doc,.docx,image/*"
+                accept=".txt,.md,.json,.pdf,.docx,image/*"
               />
 
               <button
                 type="button"
+                aria-label="Прикрепить файл"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={isLoading}
                 className="flex-shrink-0 w-12 h-12 bg-white/10 hover:bg-white/20 border border-white/20 rounded-xl flex items-center justify-center text-white/60 hover:text-white transition-all duration-200 disabled:opacity-50"
@@ -444,13 +572,16 @@ export default function ChatPage() {
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   placeholder="Введите ваш вопрос..."
-                  className="w-full h-12 bg-white/10 border border-white/20 rounded-xl px-4 pr-12 text-black placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 transition-all duration-200 backdrop-blur-xl"
+                  aria-label="Сообщение"
+                  maxLength={8000}
+                  className="w-full h-12 bg-white/10 border border-white/20 rounded-xl px-4 pr-12 text-white placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 transition-all duration-200 backdrop-blur-xl"
                   disabled={isLoading}
                 />
               </div>
 
               <button
                 type="submit"
+                aria-label="Отправить сообщение"
                 disabled={isLoading || !input.trim()}
                 className="flex-shrink-0 w-12 h-12 bg-gradient-to-r from-blue-500 to-purple-600 hover:from-blue-600 hover:to-purple-700 rounded-xl flex items-center justify-center text-white transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed shadow-lg shadow-blue-500/25"
               >
@@ -472,6 +603,7 @@ export default function ChatPage() {
               </div>
             )}
           </div>
+        </div>
         </div>
       </div>
     </div>

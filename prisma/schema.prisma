@@ -63,6 +63,7 @@ model Chat {
   messages  Message[]
   files     File[]
 
+  @@index([userId, updatedAt, id])
   @@map("chats")
 }
 
@@ -71,10 +72,13 @@ model Message {
   role      String
   content   String
   chatId    String   @map("chat_id")
+  turnId    String?  @map("turn_id") @db.Uuid
   createdAt DateTime @default(now()) @map("created_at")
 
   chat      Chat     @relation(fields: [chatId], references: [id], onDelete: Cascade)
 
+  @@unique([turnId, role])
+  @@index([chatId, createdAt, id])
   @@map("messages")
 }
 

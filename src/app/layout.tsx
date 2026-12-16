@@ -1,13 +1,10 @@
 import type { Metadata } from 'next'
-import { Inter } from 'next/font/google'
 import './globals.css'
 import { Providers } from './providers'
 
-const inter = Inter({ subsets: ['latin'] })
-
 export const metadata: Metadata = {
-  title: 'AIst - AI Chat Assistant',
-  description: 'Your personal AI chat assistant',
+  title: '/AIST — Document-aware AI assistant',
+  description: 'Chat with an AI assistant and ask questions about your documents.',
 }
 
 export default function RootLayout({
@@ -16,8 +13,8 @@ export default function RootLayout({
   children: React.ReactNode
 }) {
   return (
-    <html lang="en">
-      <body className={inter.className}>
+    <html lang="ru">
+      <body>
         <Providers>
           {children}
         </Providers>
